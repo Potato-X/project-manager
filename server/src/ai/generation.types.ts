@@ -8,7 +8,7 @@ export interface ProjectPlan {
   name: string;
   architecture: string;
   summary?: string;
-  files: { path: string; purpose: string }[];
+  files: { path: string; purpose: string; dependsOn?: string[]; template?: 'auto' | 'none' }[];
 }
 export interface GenerationCheckpoint {
   plan: ProjectPlan;
@@ -42,6 +42,16 @@ export interface ManagedProject {
   head: string; generationId: string; versions: ProjectVersion[]; updatedAt: string;
 }
 export type GenerationStage = 'planning' | 'coding' | 'testing' | 'committing' | 'packaging';
+export interface GenerationRequestMetric {
+  label: string; attempt: number; durationMs: number; firstTokenMs?: number;
+  inputCharacters: number; outputCharacters: number;
+  outcome: 'success' | 'failed' | 'cancelled'; code?: string;
+}
+export interface GenerationMetrics {
+  requests: GenerationRequestMetric[];
+  templateFiles: string[];
+  stageDurationMs: Partial<Record<GenerationStage, number>>;
+}
 export interface GenerationTask {
   id: string;
   analysisTaskId: string;
@@ -61,6 +71,8 @@ export interface GenerationTask {
   totalFiles: number;
   files: { path: string; bytes: number; encoding?: 'base64' }[];
   currentFile?: string;
+  currentFiles?: string[];
+  metrics?: GenerationMetrics;
   progressMessage?: string;
   canResume?: boolean;
   resumedAt?: string;

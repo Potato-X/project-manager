@@ -4,7 +4,7 @@ import {
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { Observable, Subject } from 'rxjs';
 import { AiConfigService } from './ai-config.service';
 import { AiTasksService } from './ai-tasks.service';
@@ -20,17 +20,21 @@ import { projectZip } from './project-zip';
 import { AiProviderError } from './responses.client';
 import { writeJsonAtomic, writeTextAtomic } from './storage';
 import { fileBuffer } from './project-assets';
+import { restoredFiles } from './project-scheduling';
 
 interface Entry extends SavedGeneration {
   events: Subject<GenerationEvent>;
   abort: AbortController;
   execution?: Promise<void>;
+  writes?: Promise<void>;
+  lastProgressWrite?: number;
+  measuredStage?: GenerationTask['stage'];
+  stageStarted?: number;
 }
 
 @Injectable()
 export class GenerationService implements OnModuleInit, OnModuleDestroy {
   private readonly entries = new Map<string, Entry>();
-  private writes: Promise<unknown> = Promise.resolve();
   private readonly locks = new Set<string>();
   private readonly deletedProjects = new Set<string>();
   private reservations = 0;
@@ -125,6 +129,8 @@ export class GenerationService implements OnModuleInit, OnModuleDestroy {
 
   private async execute(entry: Entry, config: AiRuntimeConfig, recovery?: GenerationRecovery) {
     const { task, source, abort } = entry;
+    task.metrics ??= { requests: [], templateFiles: [], stageDurationMs: {} };
+    entry.measuredStage = undefined; entry.stageStarted = undefined;
     try {
       abort.signal.throwIfAborted();
       task.status = 'running';
@@ -152,8 +158,9 @@ export class GenerationService implements OnModuleInit, OnModuleDestroy {
           abort.signal.throwIfAborted();
           delete task.progressMessage;
           task.stage = 'coding';
-          task.currentFile = path;
-          await this.progress(entry);
+          task.currentFiles = [...new Set([...(task.currentFiles ?? []), path])];
+          task.currentFile = task.currentFiles[0];
+          await this.progress(entry, false);
         },
         file: async file => {
           abort.signal.throwIfAborted();
@@ -161,13 +168,17 @@ export class GenerationService implements OnModuleInit, OnModuleDestroy {
           if (!file.encoding) bytes += Buffer.byteLength(file.content);
           if (bytes > PROJECT_SCOPES[task.scope].maxBytes) throw new AiProviderError('OUTPUT_TOO_LARGE', `${PROJECT_SCOPES[task.scope].label}源码总大小超过 ${PROJECT_SCOPES[task.scope].maxBytes / 1_000_000} MB，文件数量不限，但仍需控制源码总大小。`);
           await this.saveFile(task, file);
+          task.currentFiles = task.currentFiles?.filter(path => path !== file.path);
+          task.currentFile = task.currentFiles?.[0];
           await this.progress(entry);
         },
         retry: async message => {
           abort.signal.throwIfAborted();
           task.progressMessage = message;
-          await this.progress(entry);
+          await this.progress(entry, false);
         },
+        measure: metric => { task.metrics!.requests.push(metric); },
+        template: path => { if (!task.metrics!.templateFiles.includes(path)) task.metrics!.templateFiles.push(path); },
       }, task.scope, iteration, recovery);
       if (!codeComplete && entry.verificationOnly) {
         entry.checkpoint = { plan: result.plan, kept: [], phase: 'coding', hashes: {} };
@@ -230,6 +241,8 @@ export class GenerationService implements OnModuleInit, OnModuleDestroy {
         : { code: 'GENERATION_FAILED', message: error instanceof ConflictException ? String(error.message) : '项目生成或保存失败，请重试并检查服务器存储空间。' };
     }
     delete task.progressMessage;
+    delete task.currentFiles;
+    this.recordStage(entry, true);
     task.updatedAt = new Date().toISOString();
     try { await this.persist(entry); } catch {
       task.status = 'failed';
@@ -245,7 +258,6 @@ export class GenerationService implements OnModuleInit, OnModuleDestroy {
     const root = this.sourceRoot(task);
     const filename = resolve(root, file.path);
     if (!filename.startsWith(`${root}\\`) && !filename.startsWith(`${root}/`)) throw new Error('Invalid output path');
-    await mkdir(dirname(filename), { recursive: true });
     const content = fileBuffer(file);
     await writeTextAtomic(filename, content);
     const checkpoint = this.find(task.id).checkpoint;
@@ -254,17 +266,35 @@ export class GenerationService implements OnModuleInit, OnModuleDestroy {
   }
   private sourceRoot(task: GenerationTask) { return resolve(this.projectDirectory(task.id), task.projectName); }
 
-  private async progress(entry: Entry) {
+  private recordStage(entry: Entry, finished = false) {
+    const now = performance.now();
+    if (entry.measuredStage && entry.stageStarted !== undefined && entry.task.metrics) {
+      const durations = entry.task.metrics.stageDurationMs;
+      durations[entry.measuredStage] = (durations[entry.measuredStage] ?? 0) + Math.round(now - entry.stageStarted);
+    }
+    entry.stageStarted = finished ? undefined : now;
+    entry.measuredStage = finished ? undefined : entry.task.stage;
+  }
+
+  private async progress(entry: Entry, durable = true) {
+    const stageChanged = entry.measuredStage !== entry.task.stage;
+    this.recordStage(entry);
     entry.task.updatedAt = new Date().toISOString();
-    await this.persist(entry);
+    // File completion always flushes its checkpoint. Cosmetic updates coalesce.
+    if (durable || stageChanged || performance.now() - (entry.lastProgressWrite ?? 0) >= 1000) await this.persist(entry);
     entry.events.next({ kind: 'progress', task: this.snapshot(entry.task.id) });
   }
+
   private persist(entry: Entry) {
-    const snapshot: SavedGeneration = structuredClone({ task: entry.task, source: entry.source, iteration: entry.iteration, verificationOnly: entry.verificationOnly, checkpoint: entry.checkpoint });
-    const write = this.writes.then(() => writeJsonAtomic(resolve(this.directory, `${entry.task.id}.json`), snapshot));
-    this.writes = write.catch(() => undefined);
+    entry.lastProgressWrite = performance.now();
+    // The frozen analysis and Git baseline are immutable; clone only mutable state.
+    const snapshot: SavedGeneration = { ...structuredClone({ task: entry.task, checkpoint: entry.checkpoint }),
+      source: entry.source, iteration: entry.iteration, verificationOnly: entry.verificationOnly };
+    const write = (entry.writes ?? Promise.resolve()).then(() => writeJsonAtomic(resolve(this.directory, entry.task.id + '.json'), snapshot));
+    entry.writes = write.catch(() => undefined);
     return write;
   }
+
   private find(id: string) {
     const entry = this.entries.get(id);
     if (!entry || this.deletedProjects.has(entry.task.projectId || '')) throw new NotFoundException('项目生成任务不存在。');
@@ -320,12 +350,10 @@ export class GenerationService implements OnModuleInit, OnModuleDestroy {
       // Extra handoff files may have been saved just before the process stopped.
       const plan = parsePlan(JSON.stringify(entry.checkpoint.plan), task.scope, task.projectName);
       const byPath = new Map(files.map(file => [file.path, file]));
-      const prefix: ProjectFile[] = [];
-      for (const target of plan.files) { const file = byPath.get(target.path); if (!file) break; prefix.push(file); }
-      if (plan.files.some(target => byPath.has(target.path) && !prefix.some(file => file.path === target.path))) {
-        throw new ConflictException('已保存的文件缺少中间步骤，请恢复文件后继续，或选择重新生成。');
-      }
-      return { checkpoint: { ...structuredClone(entry.checkpoint), plan }, files: prefix, projectName: task.projectName, nextFile: task.currentFile };
+      let completed: ProjectFile[];
+      try { completed = restoredFiles(plan, plan.files.flatMap(target => byPath.has(target.path) ? [byPath.get(target.path)!] : [])); }
+      catch (error) { throw new ConflictException(error instanceof AiProviderError ? error.message : '已保存文件与断点不一致。'); }
+      return { checkpoint: { ...structuredClone(entry.checkpoint), plan }, files: completed, projectName: task.projectName, nextFile: task.currentFile };
     }
     return { checkpoint: entry.checkpoint ? structuredClone(entry.checkpoint) : undefined, files, projectName: task.projectName, nextFile: task.currentFile };
   }
@@ -370,7 +398,7 @@ export class GenerationService implements OnModuleInit, OnModuleDestroy {
       task.projectId ??= randomUUID();
       task.model = config.model;
       task.status = 'queued'; task.resumedAt = new Date().toISOString(); task.updatedAt = task.resumedAt;
-      delete task.error; delete task.artifact;
+      delete task.error; delete task.artifact; delete task.currentFiles;
       task.progressMessage = `已保留 ${recovery.files.length} 个文件，正在恢复未完成步骤…`;
       entry.abort = new AbortController(); entry.events = new Subject();
       try { await this.persist(entry); } catch (error) { task.status = 'failed'; throw error; }
@@ -410,7 +438,7 @@ export class GenerationService implements OnModuleInit, OnModuleDestroy {
         const project = await this.repositories.get(id);
         const entries = [...this.entries.values()].filter(entry => entry.task.projectId === id);
         await Promise.allSettled(entries.map(entry => entry.execution));
-        await this.writes;
+        await Promise.all(entries.map(entry => entry.writes));
         ids = [...new Set([...project.versions.map(version => version.generationId), ...entries.map(entry => entry.task.id)])];
         await writeJsonAtomic(resolve(this.deletionsDirectory, `${id}.json`), ids);
         this.deletedProjects.add(id);
@@ -498,6 +526,6 @@ export class GenerationService implements OnModuleInit, OnModuleDestroy {
     for (const entry of this.entries.values()) entry.abort.abort();
     await Promise.allSettled([...this.entries.values()].map(entry => entry.execution));
     for (const entry of this.entries.values()) entry.events.complete();
-    await this.writes;
+    await Promise.all([...this.entries.values()].map(entry => entry.writes));
   }
 }

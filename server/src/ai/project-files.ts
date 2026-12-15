@@ -102,7 +102,14 @@ export function parsePlan(text: string, scope: GenerationScope = 'frontend', exi
         typeof item.purpose !== 'string' || !item.purpose.trim() || item.purpose.length > 1500) {
       return invalid('项目文件规划缺少说明，请重试生成。');
     }
-    return { path: projectPath(item.path), purpose: item.purpose };
+    const metadata = item as { dependsOn?: unknown; template?: unknown };
+    if (metadata.dependsOn !== undefined && (!Array.isArray(metadata.dependsOn) ||
+        metadata.dependsOn.some(path => typeof path !== 'string'))) return invalid('文件依赖需为项目路径数组。');
+    if (metadata.template !== undefined && !['auto', 'none'].includes(String(metadata.template))) return invalid('文件模板选项无效。');
+    return { path: projectPath(item.path), purpose: item.purpose,
+      ...(Array.isArray(metadata.dependsOn) ? { dependsOn: [...new Set(metadata.dependsOn.map(projectPath))] } : {}),
+      ...(metadata.template !== undefined ? { template: metadata.template as 'auto' | 'none' } : {}),
+    };
   });
   const seen = new Set<string>();
   for (const file of files) {
@@ -116,6 +123,20 @@ export function parsePlan(text: string, scope: GenerationScope = 'frontend', exi
     return invalid('项目规划缺少 package.json 或 README.md，请重试生成。');
   }
   validateScopeFiles(files, scope);
+  const byPath = new Map(files.map(file => [file.path, file]));
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const visit = (path: string) => {
+    if (visited.has(path)) return;
+    if (visiting.has(path)) return invalid('项目规划的文件依赖存在循环。');
+    visiting.add(path);
+    for (const dependency of byPath.get(path)!.dependsOn ?? []) {
+      if (!byPath.has(dependency)) return invalid('项目规划引用了不存在的文件依赖。');
+      visit(dependency);
+    }
+    visiting.delete(path); visited.add(path);
+  };
+  for (const file of files) visit(file.path);
   projectPath(name);
   if (value.summary !== undefined && (typeof value.summary !== 'string' || !value.summary.trim() || value.summary.length > 240)) return invalid('项目功能总结格式无效。');
   return { name, architecture: value.architecture, files, ...(typeof value.summary === 'string' ? { summary: value.summary } : {}) };

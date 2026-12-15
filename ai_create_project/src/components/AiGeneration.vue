@@ -38,7 +38,7 @@ const label = computed(() => {
   if (task.value.stage === 'testing') return '正在验证构建并逐项测试功能…'
   if (task.value.stage === 'committing') return '正在汇总功能并保存 Git 版本…'
   if (task.value.stage === 'packaging') return '正在整理项目并打包…'
-  if (task.value.stage === 'coding') return '正在逐个编写项目文件…'
+  if (task.value.stage === 'coding') return task.value.currentFiles && task.value.currentFiles.length > 1 ? '正在编写 ' + task.value.currentFiles.length + ' 个项目文件…' : '正在编写项目文件…'
   return '正在规划项目结构…'
 })
 let source: EventSource | null = null

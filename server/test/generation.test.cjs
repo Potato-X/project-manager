@@ -269,6 +269,18 @@ describe('Confirmed solution to project files, streaming progress and ZIP downlo
       if (input.iteration) output = input.target
         ? JSON.stringify({ path: input.target.path, content: scopeFiles[scope][input.target.path] + '\n// Iteration feature\n' })
         : JSON.stringify({ ...scopePlan(scope), summary:'增加新增任务校验与回归测试', files: [{ path:scope==='fullstack'?'frontend/src/app.js':scope==='backend'?'src/tasks.service.ts':'src/app.js',purpose:'改进新增任务体验',action:'write' }] });
+      if (!input.target && input.project.description.includes('PARALLEL_RECOVERY')) {
+        const value = JSON.parse(output);
+        const dependencies = {
+          'package.json': [], 'src/app.js': ['package.json'], 'src/style.css': ['package.json'],
+          'src/main.js': ['src/app.js', 'src/style.css'], 'index.html': ['src/main.js'],
+          'SPROUT_TEST_PLAN.json': ['src/app.js'], 'tests/create.spec.ts': ['SPROUT_TEST_PLAN.json'],
+          'playwright.config.ts': ['package.json'],
+        };
+        value.files = value.files.map(file => ({ ...file, template: 'none',
+          dependsOn: file.path === 'README.md' ? value.files.map(f => f.path).filter(path => path !== file.path) : dependencies[file.path] }));
+        output = JSON.stringify(value);
+      }
       if (!input.target && (input.recovery || input.iteration?.request.includes('PROJECT_NAME_'))) {
         const value = JSON.parse(output);
         if (input.iteration?.request.includes('PROJECT_NAME_OMITTED')) delete value.name;
@@ -734,6 +746,30 @@ describe('Confirmed solution to project files, streaming progress and ZIP downlo
     assert.equal((await request(`/tasks/${source.id}/generation`)).body, null);
     assert.equal((await request(`/generations/${failed.id}/retry`, 'POST')).status, 409);
     assert.equal((await fetch(`${base}/generations/${done.id}/download`)).status, 200);
+  });
+  it('persists parallel completions, restarts and resumes gaps without regenerating saved files', async () => {
+    const source = await fresh('PARALLEL_RECOVERY');
+    pausedTargets.set(source.input.description, 'src/app.js');
+    const created = (await request('/tasks/' + source.id + '/generate', 'POST')).body;
+    await wait(created.id, task => task.currentFiles?.includes('src/app.js') && task.files.some(file => file.path === 'src/style.css'));
+    const stopped = (await request('/generations/' + created.id + '/cancel', 'POST')).body;
+    assert.equal(stopped.status, 'cancelled');
+    assert.ok(stopped.files.some(file => file.path === 'src/style.css'));
+    assert.ok(!stopped.files.some(file => file.path === 'src/app.js'));
+    const checkpoint = JSON.parse(await readFile(join(directory, 'generations', created.id + '.json'), 'utf8'));
+    assert.equal(Object.keys(checkpoint.checkpoint.hashes).length, stopped.files.length);
+    await app.close(); await boot();
+    pausedTargets.delete(source.input.description);
+    const offset = calls.length;
+    assert.equal((await request('/generations/' + created.id + '/resume', 'POST')).status, 202);
+    const done = await wait(created.id);
+    assert.equal(done.status, 'completed', JSON.stringify(done.error));
+    const resumed = calls.slice(offset).map(call => JSON.parse(call.input));
+    assert.ok(resumed.every(input => input.target && !stopped.files.some(file => file.path === input.target.path)));
+    assert.ok(done.metrics.requests.some(metric => metric.outcome === 'cancelled'));
+    assert.ok(done.metrics.stageDurationMs.coding > 0);
+    assert.ok(done.metrics.requests.every(metric => metric.inputCharacters > 0));
+    assert.equal((await request('/projects/' + done.projectId)).body.versions.length, 1);
   });
   it('resumes the same failed task from its saved plan, without rewriting completed fullstack files', async () => {
     const source = await fresh('CHECKPOINT_FAILURE');

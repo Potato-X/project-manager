@@ -74,6 +74,7 @@ export interface GenerationTask {
   totalFiles: number
   files: { path: string; bytes: number }[]
   currentFile?: string
+  currentFiles?: string[]
   progressMessage?: string
   canResume?: boolean
   resumedAt?: string
