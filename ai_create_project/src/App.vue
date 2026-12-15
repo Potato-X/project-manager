@@ -3,7 +3,10 @@ import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import AppIcon from './components/AppIcon.vue'
 import AiSettings from './components/AiSettings.vue'
 import AiAnalysis from './components/AiAnalysis.vue'
-import { type AnalysisTask, type GenerationTask } from './services/ai'
+import ManagedProjects from './components/ManagedProjects.vue'
+import { aiRequest, type AnalysisTask, type GenerationTask, type ImportedRequirementDocument, type ManagedProject } from './services/ai'
+import { pendingClarifications } from './utils/clarifications'
+import { appendRequirementDocument, MAX_REQUIREMENT_CHARACTERS, REQUIREMENT_DOCUMENT_ACCEPT, validateRequirementFile } from './utils/requirement-documents'
 
 type ProjectType = 'web' | 'admin' | 'mobile' | 'other'
 type WorkflowStep = 'description' | 'requirements' | 'solutions' | 'generation'
@@ -14,13 +17,15 @@ const DRAFT_KEY = 'sprout-project-draft-v1'
 const AUTOSAVE_KEY = 'sprout-autosave-v1'
 const LAST_TASK_KEY = 'sprout-last-analysis-v1'
 const WORKFLOW_STEP_KEY = 'sprout-workflow-step-v1'
+const WORKSPACE_KEY = 'sprout-workspace-view-v1'
+const PROJECT_KEY = 'sprout-managed-project-v1'
 const workflowSteps: { id: WorkflowStep; number: string; label: string }[] = [
   { id: 'description', number: '01', label: '需求描述' },
   { id: 'requirements', number: '02', label: '需求拆解' },
   { id: 'solutions', number: '03', label: '技术方案' },
   { id: 'generation', number: '04', label: '生成项目' },
 ]
-const MAX_DESCRIPTION = 10000
+const MAX_DESCRIPTION = MAX_REQUIREMENT_CHARACTERS
 const types: { id: ProjectType; label: string; icon: string }[] = [
   { id: 'web', label: 'Web 网站', icon: 'globe' },
   { id: 'admin', label: '管理后台', icon: 'layout' },
@@ -58,6 +63,18 @@ const initialDraft = readDraft()
 const form = reactive({ name: initialDraft?.name ?? '', type: initialDraft?.type ?? 'web' as ProjectType, description: initialDraft?.description ?? '', attachments: initialDraft?.attachments ?? [] as string[] })
 const storedDraft = ref<Draft | null>(initialDraft)
 const modal = ref<Modal>(null)
+const workspaceView = ref<'create' | 'projects'>('create')
+const managedProjectId = ref<string>()
+try {
+  if (localStorage.getItem(WORKSPACE_KEY) === 'projects') workspaceView.value = 'projects'
+  const id = localStorage.getItem(PROJECT_KEY)
+  if (id && /^[0-9a-f-]{36}$/i.test(id)) managedProjectId.value = id
+} catch { /* Navigation works without browser storage. */ }
+watch(workspaceView, value => { try { localStorage.setItem(WORKSPACE_KEY, value) } catch { /* Optional history. */ } })
+watch(managedProjectId, value => {
+  try { if (value) localStorage.setItem(PROJECT_KEY, value); else localStorage.removeItem(PROJECT_KEY) } catch { /* Optional history. */ }
+})
+function openManagedProject(id: string) { managedProjectId.value = id; workspaceView.value = 'projects' }
 const lastTaskId = ref<string | null>(null)
 try {
   const saved = localStorage.getItem(LAST_TASK_KEY)
@@ -75,13 +92,35 @@ const analysisSession = ref(lastTaskId.value ? {
 } : null)
 const analysisTask = ref<AnalysisTask | null>(null)
 const generationTask = ref<GenerationTask | null>(null)
+const existingProjectId = ref<string>()
+function updateGenerationTask(task: GenerationTask | null) {
+  if (!analysisSession.value || (task && task.analysisTaskId !== analysisTask.value?.id)) return
+  generationTask.value = task
+  if (task?.status === 'completed' && task.commit && task.projectId) {
+    const projectId = task.projectId
+    resetCreation()
+    openManagedProject(projectId)
+    notify('项目创建成功，已保存到「我的已有项目」')
+  }
+}
+function handleDeletedProject(id: string) {
+  if (existingProjectId.value === id) existingProjectId.value = undefined
+  if (generationTask.value?.projectId === id) {
+    generationTask.value = null
+    if (analysisSession.value) analysisSession.value = { ...analysisSession.value, key: ++sessionNumber, taskId: analysisTask.value?.id || lastTaskId.value, autoStart: false }
+  }
+}
+const pendingQuestionCount = computed(() => analysisTask.value?.status === 'completed' ? pendingClarifications(analysisTask.value.output).length : 0)
 const workflowBusy = ref(false)
 const draftChanged = computed(() => Boolean(analysisTask.value && (
   form.name !== (analysisTask.value.input.name || '') || form.type !== analysisTask.value.input.type ||
   form.description !== analysisTask.value.input.description
 )))
 watch(activeStep, value => {
-  try { localStorage.setItem(WORKFLOW_STEP_KEY, value) } catch { /* Navigation still works. */ }
+  try {
+    if (analysisSession.value) localStorage.setItem(WORKFLOW_STEP_KEY, value)
+    else localStorage.removeItem(WORKFLOW_STEP_KEY)
+  } catch { /* Navigation still works. */ }
 })
 
 function stepAvailable(step: WorkflowStep) {
@@ -95,6 +134,7 @@ function stepStatus(step: WorkflowStep) {
   if (step === 'description') return task ? '已提交' : '填写中'
   if (step === 'requirements') {
     if (!task) return analysisSession.value ? '读取中' : ''
+    if (pendingQuestionCount.value) return pendingQuestionCount.value + ' 项待回复'
     if (task.stage === 'solutions' || task.status === 'completed') return '已完成'
     return task.status === 'failed' ? '待重试' : task.status === 'cancelled' ? '已停止' : '拆解中'
   }
@@ -118,8 +158,16 @@ function handleTabKeydown(event: KeyboardEvent) {
   document.getElementById(`tab-${next.id}`)?.focus()
 }
 function updateAnalysisTask(task: AnalysisTask | null) {
+  if (!analysisSession.value) return
+  const changed = analysisTask.value?.id !== task?.id
   if (analysisTask.value?.id !== task?.id || analysisTask.value?.decision?.confirmedAt !== task?.decision?.confirmedAt) generationTask.value = null
   analysisTask.value = task
+  if (changed) {
+    existingProjectId.value = undefined
+    if (task) void aiRequest<ManagedProject[]>('/projects').then(projects => {
+      if (analysisTask.value?.id === task.id) existingProjectId.value = projects.find(project => project.analysisTaskId === task.id)?.id || existingProjectId.value
+    }).catch(() => { /* Generation records also restore the project link. */ })
+  }
   if (task && !stepAvailable(activeStep.value)) activeStep.value = task.status === 'completed' ? 'solutions' : 'requirements'
 }
 const autoSave = ref(true)
@@ -129,13 +177,18 @@ const toast = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
 const descriptionInput = ref<HTMLTextAreaElement | null>(null)
 const importing = ref(false)
+const importStatus = ref('')
+const importIssues = ref<string[]>([])
+const importWarnings = ref<string[]>([])
+let importController: AbortController | null = null
 const modalPanel = ref<HTMLDialogElement | null>(null)
 let previousFocus: HTMLElement | null = null
 let previousOverflow = ''
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 let toastTimer: ReturnType<typeof setTimeout> | undefined
+let creationEpoch = 0
 const hasContent = computed(() => Boolean(form.name.trim() || form.description.trim() || form.attachments.length))
-const canPreview = computed(() => form.description.trim().length >= 20)
+const canPreview = computed(() => !importing.value && form.description.trim().length >= 20)
 const currentType = computed(() => types.find(type => type.id === form.type)!)
 const checks = computed(() => [
   { label: '说明你想解决的问题', done: form.description.trim().length >= 40 },
@@ -167,6 +220,12 @@ function saveDraft(silent = false) {
 }
 watch(form, () => {
   clearTimeout(saveTimer)
+  if (!hasContent.value && form.type === 'web') {
+    storedDraft.value = null
+    saveState.value = 'idle'
+    try { localStorage.removeItem(DRAFT_KEY) } catch { /* Editing still works without storage. */ }
+    return
+  }
   saveState.value = autoSave.value ? 'pending' : 'idle'
   if (autoSave.value) saveTimer = setTimeout(() => saveDraft(true), 500)
 }, { deep: true })
@@ -194,6 +253,7 @@ function useExample(index: number) {
   const example = examples[index]
   if (!example) return
   if (hasContent.value && !window.confirm('使用示例会替换当前填写的内容，是否继续？')) return
+  cancelDocumentImport()
   form.name = example.name
   form.type = example.type
   form.description = example.description
@@ -202,9 +262,12 @@ function useExample(index: number) {
   activeStep.value = 'description'
   notify('已填入示例，你可以继续修改成自己的想法')
 }
-function newProject() {
-  if (workflowBusy.value) { notify('当前任务仍在执行，请先等待完成或在对应页签停止任务'); return }
-  if (hasContent.value && !window.confirm('新建项目会清空当前表单，是否继续？建议先下载需求文档。')) return
+function resetCreation() {
+  const analysisIds = new Set([
+    lastTaskId.value, analysisSession.value?.taskId, analysisTask.value?.id,
+    analysisTask.value?.parentTaskId, generationTask.value?.analysisTaskId,
+  ].filter((id): id is string => Boolean(id)))
+  cancelDocumentImport()
   clearTimeout(saveTimer)
   form.name = ''
   form.type = 'web'
@@ -214,15 +277,35 @@ function newProject() {
   analysisSession.value = null
   analysisTask.value = null
   generationTask.value = null
+  existingProjectId.value = undefined
+  workflowBusy.value = false
   lastTaskId.value = null
   activeStep.value = 'description'
-  try { localStorage.removeItem(LAST_TASK_KEY) } catch { /* Current session has been reset. */ }
+  storedDraft.value = null
+  saveState.value = 'idle'
+  try {
+    const keys = [DRAFT_KEY, LAST_TASK_KEY, WORKFLOW_STEP_KEY]
+    // Clear this creation's local selections; keep managed-project drafts and preferences.
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index)
+      if (key && [...analysisIds].some(id => key === `sprout-clarification-draft-v1:${id}` ||
+        key.startsWith(`sprout-generation-scope-v1:${id}:`))) keys.push(key)
+    }
+    for (const key of keys) localStorage.removeItem(key)
+  } catch { /* Current session has been reset even when storage is unavailable. */ }
+}
+function newProject() {
+  if (workflowBusy.value) { notify('当前任务仍在执行，请先等待完成或在对应页签停止任务'); return }
+  if (hasContent.value && !window.confirm('新建项目会清空当前表单，是否继续？建议先下载需求文档。')) return
+  resetCreation()
+  workspaceView.value = 'create'
   nextTick(() => descriptionInput.value?.focus())
 }
 function restoreDraft() {
   const draft = storedDraft.value
   if (!draft) return
   if (hasContent.value && !window.confirm('将表单恢复到最近保存的草稿，是否继续？')) return
+  cancelDocumentImport()
   form.name = draft.name
   form.type = draft.type
   form.description = draft.description
@@ -231,34 +314,66 @@ function restoreDraft() {
   activeStep.value = 'description'
   notify('已恢复最近保存的草稿')
 }
+function cancelDocumentImport() {
+  ++creationEpoch
+  importController?.abort()
+  importController = null
+  importing.value = false
+  importStatus.value = ''
+  importIssues.value = []
+  importWarnings.value = []
+  if (fileInput.value) fileInput.value.value = ''
+}
+function stopDocumentImport() {
+  cancelDocumentImport()
+  importStatus.value = '已停止导入，已合并的文字保留在下方。'
+}
 async function importFiles(event: Event) {
   const input = event.target as HTMLInputElement
   const files = Array.from(input.files ?? [])
+  if (!files.length || importing.value || workflowBusy.value) return
+  const current = creationEpoch
+  const controller = new AbortController()
+  importController = controller
   importing.value = true
+  importIssues.value = []
+  importWarnings.value = []
   let imported = 0
   try {
-    for (const file of files) {
-      if (!/\.(txt|md)$/i.test(file.name)) { notify('请使用 .txt 或 .md 格式的文本文件'); continue }
-      if (file.size > 100 * 1024) { notify(`「${file.name}」超过 100 KB，请精简后导入`); continue }
-      if (form.attachments.includes(file.name)) { notify(`「${file.name}」已经导入`); continue }
-      const content = (await file.text()).trim()
-      if (!content) { notify(`「${file.name}」内容为空`); continue }
-      const addition = `${form.description.trim() ? '\n\n' : ''}【参考资料：${file.name}】\n${content}`
-      if (form.description.length + addition.length > MAX_DESCRIPTION) { notify('导入后将超过 10,000 字，请精简文件或需求描述'); continue }
-      form.description += addition
-      form.attachments.push(file.name)
-      imported++
+    for (const [index, file] of files.entries()) {
+      const validation = validateRequirementFile(file)
+      if (validation) { importIssues.value.push(`「${file.name}」${validation}`); continue }
+      if (form.attachments.includes(file.name)) { importIssues.value.push(`「${file.name}」已导入，可直接编辑下方文字。`); continue }
+      importStatus.value = `正在解析「${file.name}」（${index + 1}/${files.length}）…`
+      const data = new FormData()
+      data.append('file', file)
+      try {
+        const document = await aiRequest<ImportedRequirementDocument>('/requirements/import', {
+          method: 'POST', body: data, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]),
+        })
+        if (current !== creationEpoch) return
+        form.description = appendRequirementDocument(form.description, file.name, document.text)
+        form.attachments.push(file.name)
+        importWarnings.value.push(...document.warnings.map(warning => `「${file.name}」${warning}`))
+        imported++
+      } catch (cause) {
+        if (current !== creationEpoch) return
+        importIssues.value.push(`「${file.name}」${(cause as Error).message}`)
+      }
     }
-    if (imported) notify(`已将 ${imported} 份参考资料合并到需求描述`)
-  } catch { notify('文件读取失败，请检查后重试') }
-  finally { importing.value = false; input.value = '' }
+    importStatus.value = imported ? `已将 ${imported} 份文档的文字合并到下方，可编辑、预览后开始 AI 拆解。` : '本次未导入文档，请查看提示后重试。'
+    if (imported) { notify(`已导入 ${imported} 份需求文档`); await nextTick(); descriptionInput.value?.focus() }
+  } finally { if (current === creationEpoch) { importing.value = false; importController = null; input.value = '' } }
 }
 function preview() {
+  if (importing.value) { notify('请等待文档解析完成，或停止导入后预览'); return }
   if (!canPreview.value) { notify('请至少输入 20 个字，让项目想法更清楚'); descriptionInput.value?.focus(); return }
   if (autoSave.value) saveDraft(true)
   modal.value = 'preview'
 }
 function analyze() {
+  if (importing.value) { notify('请等待文档解析完成后再开始分析'); return }
+  if (existingProjectId.value) { modal.value = null; openManagedProject(existingProjectId.value); return }
   if (!canPreview.value) { notify('请至少输入 20 个字，再开始 AI 分析'); return }
   if (workflowBusy.value) { notify('当前任务仍在执行，可通过上方页签查看进度'); return }
   if (autoSave.value) saveDraft(true)
@@ -271,9 +386,10 @@ function analyze() {
 }
 function openRecentAnalysis() {
   if (!analysisSession.value) return
-  activeStep.value = analysisTask.value?.decision ? 'generation' : analysisTask.value?.status === 'completed' ? 'solutions' : 'requirements'
+  activeStep.value = pendingQuestionCount.value ? 'requirements' : analysisTask.value?.decision ? 'generation' : analysisTask.value?.status === 'completed' ? 'solutions' : 'requirements'
 }
 function rememberAnalysis(id: string) {
+  if (!analysisSession.value) return
   lastTaskId.value = id
   try { localStorage.setItem(LAST_TASK_KEY, id) } catch { /* The current session still works. */ }
 }
@@ -301,6 +417,7 @@ function handleModalKeydown(event: KeyboardEvent) {
 function handlePageHide() { if (autoSave.value && saveState.value === 'pending') saveDraft(true) }
 window.addEventListener('pagehide', handlePageHide)
 onBeforeUnmount(() => {
+  cancelDocumentImport()
   document.body.style.overflow = previousOverflow
   handlePageHide()
   clearTimeout(saveTimer)
@@ -316,7 +433,8 @@ onBeforeUnmount(() => {
       <div class="workspace-switch"><span class="workspace-avatar">S</span><span>个人工作空间<small>让想法，生长成作品</small></span><AppIcon name="chevrons" :size="14" /></div>
       <div class="nav-caption">工作空间</div>
       <nav class="navigation">
-        <button class="nav-item active" aria-label="创建项目" @click="modal = null"><AppIcon name="sparkles" /><span>创建项目</span><span class="active-dot"></span></button>
+        <button :class="['nav-item', { active: workspaceView === 'create' }]" aria-label="创建项目" @click="modal = null; workspaceView = 'create'"><AppIcon name="sparkles" /><span>创建项目</span><span v-if="workspaceView === 'create'" class="active-dot"></span></button>
+        <button :class="['nav-item', { active: workspaceView === 'projects' }]" aria-label="我的已有项目" @click="modal = null; workspaceView = 'projects'"><AppIcon name="layers" /><span>我的已有项目</span><span v-if="workspaceView === 'projects'" class="active-dot"></span></button>
         <button class="nav-item" aria-label="我的草稿" @click="modal = 'drafts'"><AppIcon name="folder" /><span>我的草稿</span><span v-if="storedDraft" class="nav-count">1</span></button>
         <button class="nav-item" aria-label="灵感模板" @click="modal = 'templates'"><AppIcon name="grid" /><span>灵感模板</span><span class="new-tag">NEW</span></button>
       </nav>
@@ -328,8 +446,10 @@ onBeforeUnmount(() => {
       </div>
     </aside>
     <div class="main-shell" :inert="modal !== null">
-      <header class="topbar"><div class="breadcrumb"><AppIcon name="home" :size="17" /><span>工作空间</span><span class="breadcrumb-divider">/</span><strong>创建项目</strong></div><div class="topbar-actions"><span class="local-badge"><span></span>本地草稿空间</span><span class="topbar-divider"></span><button class="icon-button help-button" aria-label="打开使用指南" @click="modal = 'help'"><AppIcon name="help" :size="19" /></button><button class="mini-avatar" aria-label="打开偏好设置" @click="modal = 'settings'">我</button></div></header>
+      <header class="topbar"><div class="breadcrumb"><AppIcon name="home" :size="17" /><span>工作空间</span><span class="breadcrumb-divider">/</span><strong>{{ workspaceView === 'projects' ? '我的已有项目' : '创建项目' }}</strong></div><div class="topbar-actions"><span class="local-badge"><span></span>本地草稿空间</span><span class="topbar-divider"></span><button class="icon-button help-button" aria-label="打开使用指南" @click="modal = 'help'"><AppIcon name="help" :size="19" /></button><button class="mini-avatar" aria-label="打开偏好设置" @click="modal = 'settings'">我</button></div></header>
       <main class="workspace">
+        <ManagedProjects v-if="workspaceView === 'projects'" :project-id="managedProjectId" @create="newProject" @select="managedProjectId = $event" @deleted="handleDeletedProject" />
+        <div v-show="workspaceView === 'create'">
         <div class="page-heading"><div><h1>创建一个新项目<span class="title-dot">.</span></h1><p>从一句想法，到一个可以运行的项目。</p></div><button class="subtle-button" aria-label="新建项目" @click="newProject"><AppIcon name="plus" :size="16" />新建项目</button></div>
         <nav class="workflow-tabs" role="tablist" aria-label="项目创建流程" @keydown="handleTabKeydown">
           <button v-for="step in workflowSteps" :id="`tab-${step.id}`" :key="step.id" role="tab" :aria-controls="`panel-${step.id}`" :aria-selected="activeStep === step.id" :tabindex="activeStep === step.id ? 0 : -1" :class="['workflow-tab', { selected: activeStep === step.id }]" :disabled="!stepAvailable(step.id)" :title="stepAvailable(step.id) ? `查看${step.label}` : step.id === 'generation' ? '确认技术方案后解锁' : '完成前序步骤后解锁'" @click="selectStep(step.id)"><span class="step-number">{{ step.number }}</span>{{ step.label }}<span v-if="stepStatus(step.id)" class="tab-current">{{ stepStatus(step.id) }}</span><AppIcon v-else-if="!stepAvailable(step.id)" name="lock" :size="13" /></button>
@@ -342,10 +462,23 @@ onBeforeUnmount(() => {
             <form @submit.prevent="preview">
               <div class="field"><label for="project-name">项目名称<span class="optional">选填</span></label><input id="project-name" v-model="form.name" type="text" maxlength="80" placeholder="给你的想法起个名字" autocomplete="off" /></div>
               <fieldset class="field type-field"><legend>项目类型</legend><div class="project-types"><button v-for="type in types" :key="type.id" type="button" :class="['type-option', { chosen: form.type === type.id }]" :aria-pressed="form.type === type.id" @click="form.type = type.id"><AppIcon :name="type.icon" :size="17" /><span>{{ type.label }}</span><AppIcon v-if="form.type === type.id" class="type-check" name="check" :size="13" /></button></div></fieldset>
-              <div class="field description-field"><div class="label-row"><label for="project-description">项目需求<span class="required-dot">*</span></label><span>想法不用很完整，我们可以一起完善</span></div><div class="textarea-wrapper"><textarea id="project-description" ref="descriptionInput" v-model="form.description" :maxlength="MAX_DESCRIPTION" placeholder="我想做一个……&#10;&#10;它主要帮助谁，解决什么问题？&#10;需要哪些核心功能？&#10;有没有喜欢的设计风格，或其他特别的期待？&#10;&#10;像和朋友聊天一样，把你的想法告诉我就好。" @keydown.ctrl.enter.prevent="preview" @keydown.meta.enter.prevent="preview"></textarea><div class="textarea-footer"><span><AppIcon name="text" :size="14" />支持自然语言和 Markdown</span><span :class="{ 'near-limit': form.description.length > 9000 }">{{ form.description.length.toLocaleString() }}<span class="count-divider">/</span>10,000</span></div></div><div class="attachment-row"><input ref="fileInput" class="visually-hidden" type="file" accept=".txt,.md,text/plain,text/markdown" multiple aria-label="导入参考资料" @change="importFiles" /><button class="attachment-button" type="button" :disabled="importing" @click="fileInput?.click()"><AppIcon name="paperclip" :size="15" />{{ importing ? '正在读取…' : '添加参考资料' }}</button><span class="attachment-hint">支持 .txt、.md，每份不超过 100 KB</span></div><div v-if="form.attachments.length" class="attachment-list"><span v-for="file in form.attachments" :key="file"><AppIcon name="file" :size="13" />{{ file }}</span></div></div>
+              <div class="field description-field">
+                <div class="label-row"><label for="project-description">项目需求<span class="required-dot">*</span></label><span>手动描述，或导入已有需求文档</span></div>
+                <section class="document-import" aria-label="需求文档导入" :aria-busy="importing">
+                  <div class="document-import-heading"><span><AppIcon name="file" :size="21" /></span><div><strong>从需求文档开始</strong><p>自动读取文档文字到下方，核对后即可开始需求拆解。</p></div></div>
+                  <input ref="fileInput" class="visually-hidden" type="file" :accept="REQUIREMENT_DOCUMENT_ACCEPT" multiple aria-label="选择需求文档" @change="importFiles" />
+                  <div class="document-import-actions"><button class="secondary-button" type="button" :disabled="importing || workflowBusy" @click="fileInput?.click()"><AppIcon name="paperclip" :size="15" />{{ importing ? '正在解析文档…' : '导入需求文档' }}</button><button v-if="importing" class="subtle-button" type="button" @click="stopDocumentImport">停止导入</button><span>PDF · Word（.docx / .doc）· Markdown · TXT<br />单份最多 20 MB，合并后最多 100,000 字</span></div>
+                  <p class="document-import-note">读取正文、列表和表格中的文字；扫描件、图片和流程图请先转为文字。</p>
+                  <p v-if="importStatus" class="document-import-status" role="status">{{ importStatus }}</p>
+                  <ul v-if="importIssues.length" class="document-import-issues" role="alert"><li v-for="(issue, index) in importIssues" :key="index">{{ issue }}</li></ul>
+                  <ul v-if="importWarnings.length" class="document-import-warnings" role="status"><li v-for="(warning, index) in importWarnings" :key="index">{{ warning }}</li></ul>
+                </section>
+                <div class="textarea-wrapper"><textarea id="project-description" ref="descriptionInput" v-model="form.description" :maxlength="MAX_DESCRIPTION" placeholder="可以直接导入需求文档，也可以在这里写下你的想法。&#10;&#10;它主要帮助谁，解决什么问题？&#10;需要哪些核心功能？&#10;有没有设计风格或其他特别的期待？&#10;&#10;文档解析后的文字会显示在这里，你可以继续修改和补充。" @keydown.ctrl.enter.prevent="preview" @keydown.meta.enter.prevent="preview"></textarea><div class="textarea-footer"><span><AppIcon name="text" :size="14" />支持自然语言和 Markdown</span><span :class="{ 'near-limit': form.description.length > MAX_DESCRIPTION * 0.9 }">{{ form.description.length.toLocaleString() }}<span class="count-divider">/</span>{{ MAX_DESCRIPTION.toLocaleString() }}</span></div></div>
+                <div v-if="form.attachments.length" class="attachment-list" aria-label="已导入文档"><span v-for="file in form.attachments" :key="file"><AppIcon name="file" :size="13" />{{ file }}</span></div>
+              </div>
               <div class="example-section"><div class="example-heading"><AppIcon name="lightbulb" :size="15" /><span>还没想好？从一个灵感开始</span><button type="button" @click="modal = 'templates'">查看模板<AppIcon name="arrow-right" :size="13" /></button></div><div class="example-grid"><button v-for="(example, index) in examples" :key="example.name" type="button" class="example-button" @click="useExample(index)"><span :class="['example-icon', example.color]"><AppIcon :name="example.icon" :size="16" /></span><span>{{ example.name }}</span><AppIcon class="example-arrow" name="arrow-up-right" :size="13" /></button></div></div>
-              <div class="form-actions"><div class="privacy-note"><AppIcon name="shield" :size="15" /><span>草稿保存在浏览器，点击 AI 分析后发送需求</span></div><div class="action-buttons"><button type="button" class="secondary-button" :disabled="!hasContent" @click="saveDraft(false)">保存草稿</button><button type="submit" class="primary-button" :disabled="!canPreview"><span>预览项目需求</span><AppIcon name="arrow-right" :size="16" /></button></div></div>
-              <div class="ai-launchbar"><div><span class="ai-launch-icon"><AppIcon name="sparkles" :size="18" /></span><span><strong>准备好了？让 AI 帮你理清思路</strong><small>{{ draftChanged ? '需求已修改，重新拆解后将按新内容更新后续步骤。' : '拆解功能需求，比较技术方案，由你决定下一步。' }}</small></span></div><div class="ai-launch-actions"><button v-if="lastTaskId" type="button" class="subtle-button" @click="openRecentAnalysis">查看最近分析</button><button type="button" class="primary-button" :disabled="!canPreview || workflowBusy" @click="analyze">{{ analysisTask ? '重新拆解当前需求' : 'AI 拆解需求' }}<AppIcon name="arrow-right" :size="16" /></button></div></div>
+              <div class="form-actions"><div class="privacy-note"><AppIcon name="shield" :size="15" /><span>文档在后台解析，确认后才开始 AI 分析</span></div><div class="action-buttons"><button type="button" class="secondary-button" :disabled="!hasContent" @click="saveDraft(false)">保存草稿</button><button type="submit" class="primary-button" :disabled="!canPreview"><span>预览项目需求</span><AppIcon name="arrow-right" :size="16" /></button></div></div>
+              <div class="ai-launchbar"><div><span class="ai-launch-icon"><AppIcon name="sparkles" :size="18" /></span><span><strong>准备好了？让 AI 帮你理清思路</strong><small>{{ existingProjectId ? '项目已创建，后续需求更新请进入我的已有项目。' : draftChanged ? '需求已修改，重新拆解后将按新内容更新后续步骤。' : '拆解功能需求，比较技术方案，由你决定下一步。' }}</small></span></div><div class="ai-launch-actions"><button v-if="lastTaskId" type="button" class="subtle-button" @click="openRecentAnalysis">查看最近分析</button><button type="button" class="primary-button" :disabled="!canPreview || workflowBusy" @click="analyze">{{ existingProjectId ? '前往已有项目更新需求' : analysisTask ? '重新拆解当前需求' : 'AI 拆解需求' }}<AppIcon name="arrow-right" :size="16" /></button></div></div>
             </form>
           </section>
           <aside class="guidance" aria-label="需求填写建议">
@@ -355,7 +488,8 @@ onBeforeUnmount(() => {
           </aside>
         </div>
         </div>
-        <AiAnalysis v-if="analysisSession" v-show="activeStep !== 'description'" :key="analysisSession.key" :name="analysisSession.name" :project-type="analysisSession.projectType" :description="analysisSession.description" :task-id="analysisSession.taskId" :auto-start="analysisSession.autoStart" :page="activeStep === 'description' ? 'requirements' : activeStep" @created="rememberAnalysis" @change="updateAnalysisTask" @generation="generationTask = $event" @active="workflowBusy = $event" @navigate="selectStep" @settings="modal = 'settings'" />
+        <AiAnalysis v-if="analysisSession" v-show="activeStep !== 'description'" :key="analysisSession.key" :name="analysisSession.name" :project-type="analysisSession.projectType" :description="analysisSession.description" :task-id="analysisSession.taskId" :auto-start="analysisSession.autoStart" :page="activeStep === 'description' ? 'requirements' : activeStep" @created="rememberAnalysis" @change="updateAnalysisTask" :managed-project-id="existingProjectId" @generation="updateGenerationTask" @active="workflowBusy = $event" @navigate="selectStep" @settings="modal = 'settings'" @manage="openManagedProject" />
+        </div>
         <footer class="page-footer"><span class="footer-sprout"><AppIcon name="sprout" :size="15" />让每一个想法，都有生长的可能。</span><span>MADE FOR YOUR NEXT IDEA<span class="footer-star">✳</span></span></footer>
       </main>
     </div>
@@ -364,7 +498,7 @@ onBeforeUnmount(() => {
       <template v-if="modal === 'preview'"><div class="preview-meta"><span class="preview-icon"><AppIcon :name="currentType.icon" :size="22" /></span><div><h3>{{ form.name.trim() || '未命名项目' }}</h3><span>{{ currentType.label }}</span></div><span class="preview-badge">需求草稿</span></div><div class="preview-description">{{ form.description }}</div><div class="preview-notice"><AppIcon name="info" :size="17" /><p>这是你填写的原始需求。确认后可以开始 AI 分析，整理子需求并推荐技术方案。</p></div><div class="modal-actions"><button class="secondary-button" @click="modal = null">继续编辑</button><button class="secondary-button" @click="exportRequirements"><AppIcon name="download" :size="16" />下载需求文档</button><button class="primary-button" :disabled="workflowBusy" @click="analyze">开始拆解<AppIcon name="arrow-right" :size="16" /></button></div></template>
       <template v-else-if="modal === 'templates'"><p class="modal-description">选择一个与你的想法接近的例子，再把它变成自己的项目。</p><div class="template-list"><button v-for="(example, index) in examples" :key="example.name" class="template-item" @click="useExample(index)"><span :class="['template-icon', example.color]"><AppIcon :name="example.icon" :size="24" /></span><div><span class="template-category">{{ example.category }}</span><h3>{{ example.name }}</h3><p>{{ example.description.split('\n')[0] }}</p></div><AppIcon name="arrow-right" :size="19" /></button></div><p class="modal-footnote">使用示例前会询问是否替换已填写的内容。</p></template>
       <template v-else-if="modal === 'drafts'"><p class="modal-description">草稿保存在当前浏览器中，每次保存会更新同一份草稿。</p><button v-if="storedDraft" class="draft-item" @click="restoreDraft"><span class="preview-icon"><AppIcon name="file" :size="23" /></span><div><h3>{{ storedDraft.name.trim() || '未命名项目' }}</h3><p>{{ new Date(storedDraft.updatedAt).toLocaleString('zh-CN') }} 更新</p></div><AppIcon name="arrow-right" :size="18" /></button><div v-else class="empty-state"><AppIcon name="folder" :size="38" /><h3>还没有保存的草稿</h3><p>开始描述你的项目，灵芽会帮你记住想法。</p></div><div class="modal-actions"><button class="primary-button" @click="modal = null">继续创作<AppIcon name="arrow-right" :size="16" /></button></div></template>
-      <template v-else-if="modal === 'help'"><p class="modal-description">不需要先写一份完整的产品文档，用你习惯的方式描述即可。</p><ol class="help-steps"><li><span>1</span><div><h3>写下项目想法</h3><p>告诉我们目标用户、想解决的问题和最重要的功能。至少填写 20 个字即可预览。</p></div></li><li><span>2</span><div><h3>补充参考和偏好</h3><p>可以使用灵感模板，或导入 .txt、.md 文件。导入内容会直接合并进需求描述。</p></div></li><li><span>3</span><div><h3>预览并保存需求</h3><p>草稿默认自动保存在当前浏览器，也可以下载 Markdown 文档，方便后续开发。</p></div></li></ol><div class="help-shortcut"><span>快速预览</span><kbd>Ctrl / ⌘</kbd><span>+</span><kbd>Enter</kbd></div><div class="modal-actions"><button class="primary-button" @click="modal = null">开始我的项目<AppIcon name="arrow-right" :size="16" /></button></div></template>
+      <template v-else-if="modal === 'help'"><p class="modal-description">不需要先写一份完整的产品文档，用你习惯的方式描述即可。</p><ol class="help-steps"><li><span>1</span><div><h3>写下项目想法</h3><p>告诉我们目标用户、想解决的问题和最重要的功能。至少填写 20 个字即可预览。</p></div></li><li><span>2</span><div><h3>补充参考和偏好</h3><p>可以导入 PDF、Markdown、Word（.docx / .doc）和 TXT。解析文字会合并进需求描述，可编辑后再开始 AI 拆解；扫描件请先做 OCR。</p></div></li><li><span>3</span><div><h3>预览并保存需求</h3><p>草稿默认自动保存在当前浏览器，也可以下载 Markdown 文档，方便后续开发。</p></div></li></ol><div class="help-shortcut"><span>快速预览</span><kbd>Ctrl / ⌘</kbd><span>+</span><kbd>Enter</kbd></div><div class="modal-actions"><button class="primary-button" @click="modal = null">开始创建项目<AppIcon name="arrow-right" :size="16" /></button></div></template>
       <template v-else-if="modal === 'settings'"><AiSettings @saved="notify('AI 配置已更新')" /><div class="settings-row"><div><h3>自动保存草稿</h3><p>编辑后自动保存，下次打开可继续。</p></div><label class="toggle"><input v-model="autoSave" type="checkbox" aria-label="自动保存草稿" /><span></span></label></div><div class="settings-storage"><AppIcon name="shield" :size="21" /><div><h3>你的想法，由你保管</h3><p>草稿默认保存在浏览器。点击 AI 分析后，需求会发送到后台和已配置的模型服务。清除浏览器数据会移除本地草稿。</p></div></div><div class="modal-actions"><button class="primary-button" @click="modal = null">完成</button></div></template>
     </dialog></div></Transition>
   </div>

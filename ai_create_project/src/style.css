@@ -156,6 +156,19 @@ h1, h2, h3, h4, p { margin: 0; }
 .attachment-hint { font-size: 8px; color: #b7beb8; }
 .attachment-list { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
 .attachment-list > span { font-size: 9px; background: #f2f7f3; color: #829887; padding: 5px 7px; border-radius: 4px; display: flex; align-items: center; gap: 5px; max-width: 100%; overflow-wrap: anywhere; }
+.document-import { margin-bottom: 14px; padding: 15px; border: 1px dashed #c9d9c3; border-radius: 9px; background: #f8fbf5; min-width: 0; }
+.document-import-heading { display: flex; align-items: center; gap: 11px; }
+.document-import-heading > span { width: 36px; height: 40px; display: grid; place-items: center; flex-shrink: 0; border-radius: 7px; color: #7c9a6b; background: #eaf1e2; }
+.document-import-heading strong { display: block; font-size: 13px; font-weight: 600; color: #58734e; }
+.document-import-heading p { margin: 4px 0 0; font-size: 11px; color: #8a9a7d; line-height: 1.7; }
+.document-import-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 13px; margin-top: 13px; }
+.document-import-actions .secondary-button { font-size: 11px; padding: 9px 12px; }
+.document-import-actions > span { font-size: 10px; color: #8d9b82; line-height: 1.8; }
+.document-import-note { font-size: 10px; color: #94a188; line-height: 1.8; margin: 10px 0 0; }
+.document-import-status { font-size: 11px; color: #5f8253; line-height: 1.8; margin: 10px 0 0; overflow-wrap: anywhere; }
+.document-import-issues,.document-import-warnings { margin: 10px 0 0; padding-left: 18px; font-size: 11px; line-height: 1.8; overflow-wrap: anywhere; max-height: 200px; overflow: auto; }
+.document-import-issues { color: #a3614b; }
+.document-import-warnings { color: #927449; }
 .example-section { margin: 0 24px 16px; padding: 13px 13px 12px; border: 1px solid #ebefea; background: #fafcf9; border-radius: 7px; }
 .example-heading { display: flex; align-items: center; gap: 6px; font-size: 9px; color: #8c9b89; margin-bottom: 11px; }
 .example-heading > .app-icon { color: #b0b79a; }
@@ -545,6 +558,10 @@ kbd { border: 1px solid #dfe6d7; background: #fff; border-radius: 4px; font-size
 .workflow-page .ai-output-text { max-height: none; padding: 25px; }
 .workflow-page .ai-output-empty { min-height: 240px; }
 .workflow-solutions { display: grid; grid-template-columns: minmax(0, 1fr) minmax(285px, 340px); gap: 20px; align-items: start; margin-top: 20px; }
+.workflow-clarification-notice { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; border: 1px solid #dce9dc; border-radius: 9px; background: #f4f9ef; color: #6e9367; padding: 13px 16px; }
+.workflow-clarification-notice > .app-icon { flex-shrink: 0; }
+.workflow-clarification-notice p { flex: 1; font-size: 11px; line-height: 1.9; }
+.workflow-clarification-notice button { flex-shrink: 0; }
 .workflow-solutions > .ai-review { margin-top: 0; position: sticky; top: 22px; }
 .workflow-confirmed { display: flex; align-items: start; gap: 11px; margin-top: 20px; padding: 18px 20px; border: 1px solid #e4ebdf; background: #fff; border-radius: 10px; }
 .workflow-confirmed > .app-icon { color: #62a274; margin-top: 2px; }
@@ -557,6 +574,9 @@ kbd { border: 1px solid #dfe6d7; background: #fff; border-radius: 4px; font-size
 @media (max-width: 1150px) { .workflow-solutions { grid-template-columns: minmax(0, 1fr); } .workflow-solutions > .ai-review { position: static; } }
 @media (max-width: 600px) {
   .workflow-page { padding-top: 23px; }
+  .workflow-clarification-notice { flex-wrap: wrap; }
+  .workflow-clarification-notice p { flex-basis: calc(100% - 35px); }
+  .workflow-clarification-notice button { margin-left: auto; }
   .workflow-page-heading h2 { font-size: 20px; }
   .workflow-page-heading p { font-size: 11px; }
   .workflow-leaf { display: none; }

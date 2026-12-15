@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
+import ProjectTestReport from './ProjectTestReport.vue'
 import { API_BASE, aiRequest, type AnalysisTask, type GenerationScope, type GenerationTask } from '../services/ai'
 
 const props = defineProps<{ analysisId: string; decision: NonNullable<AnalysisTask['decision']>; disabled: boolean }>()
-const emit = defineEmits<{ active: [value: boolean]; change: [task: GenerationTask | null] }>()
+const emit = defineEmits<{ active: [value: boolean]; change: [task: GenerationTask | null]; manage: [id: string] }>()
 const task = ref<GenerationTask | null>(null)
 const loading = ref(true)
 const starting = ref(false)
 const cancelling = ref(false)
 const downloading = ref(false)
+const managing = ref(false)
 const error = ref('')
 const reconnecting = ref(false)
 const loadFailed = ref(false)
@@ -24,14 +26,17 @@ const scopeStorageKey = computed(() => `sprout-generation-scope-v1:${props.analy
 const panel = ref<HTMLElement | null>(null)
 const running = computed(() => task.value?.status === 'queued' || task.value?.status === 'running')
 const active = computed(() => loading.value || starting.value || cancelling.value || running.value)
-const percent = computed(() => task.value?.status === 'completed' ? 100 : task.value?.totalFiles ? Math.min(95, Math.round(task.value.files.length / task.value.totalFiles * 95)) : 0)
+const percent = computed(() => task.value?.status === 'completed' ? 100 : task.value?.stage === 'committing' ? 98 : task.value?.stage === 'packaging' ? 96 : task.value?.stage === 'testing' ? 88 : task.value?.totalFiles ? Math.min(85, Math.round(task.value.files.length / task.value.totalFiles * 85)) : 0)
+const stageLabels = { planning: '规划文件清单', coding: '编写代码与测试', testing: '逐项功能验证', committing: '汇总 Git 提交', packaging: '整理与打包' }
 const label = computed(() => {
   if (loading.value) return '正在读取项目生成记录…'
   if (starting.value) return '正在创建项目生成任务…'
   if (!task.value) return '让方案变成可以运行的项目'
   if (task.value.status === 'completed') return '项目源码已准备好'
-  if (task.value.status === 'failed') return '这次生成未完成，可以重试'
+  if (task.value.status === 'failed') return '这次生成未完成，可以继续创建'
   if (task.value.status === 'cancelled') return '项目生成已停止'
+  if (task.value.stage === 'testing') return '正在验证构建并逐项测试功能…'
+  if (task.value.stage === 'committing') return '正在汇总功能并保存 Git 版本…'
   if (task.value.stage === 'packaging') return '正在整理项目并打包…'
   if (task.value.stage === 'coding') return '正在逐个编写项目文件…'
   return '正在规划项目结构…'
@@ -101,15 +106,16 @@ async function load(restore = false) {
 }
 watch(() => [props.analysisId, props.decision.confirmedAt, props.decision.selection], () => load(true), { immediate: true })
 
-async function generate() {
+async function generate(restart = false) {
   if (active.value || props.disabled) return
   if (loadFailed.value) { await load(); return }
+  if (restart && !window.confirm('确定重新生成吗？将创建新的任务并从文件规划开始。当前任务和已保存文件仍会保留。')) return
   starting.value = true
   error.value = ''
   const current = epoch
   try {
     const path = task.value && ['failed', 'cancelled'].includes(task.value.status)
-      ? `/generations/${task.value.id}/retry` : `/tasks/${props.analysisId}/generate`
+      ? `/generations/${task.value.id}/${restart ? 'retry' : 'resume'}` : `/tasks/${props.analysisId}/generate`
     const next = await aiRequest<GenerationTask>(path, { method: 'POST', body: JSON.stringify({ scope: scope.value }) })
     if (!disposed && epoch === current) accept(next)
   } catch (cause) { if (!disposed && epoch === current) error.value = (cause as Error).message }
@@ -143,6 +149,15 @@ async function download() {
   } catch (cause) { if (!disposed) error.value = (cause as Error).message }
   finally { downloading.value = false }
 }
+async function manage() {
+  if (!task.value || managing.value) return
+  managing.value = true
+  try {
+    const project = await aiRequest<{ id: string }>(`/generations/${task.value.id}/manage`, { method: 'POST' })
+    if (!disposed) emit('manage', project.id)
+  } catch (cause) { if (!disposed) error.value = (cause as Error).message }
+  finally { managing.value = false }
+}
 onBeforeUnmount(() => { disposed = true; ++epoch; source?.close(); emit('active', false) })
 function focus() {
   panel.value?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' })
@@ -170,20 +185,22 @@ defineExpose({ focus })
       <div class="generation-heading"><span class="generation-icon"><AppIcon :name="task?.status === 'completed' ? 'check' : 'sparkles'" :size="23" /></span><div><h4 role="status">{{ label }}</h4><p>{{ task?.status === 'completed' ? `${task.projectName} · ${task.files.length} 个文件 · ZIP 源码包` : '依据本版需求拆解、补充记录和已确认的技术方案生成。' }}</p></div></div>
       <p v-if="!task && !loading" class="generation-intro">{{ selectedScope.label }}将使用本版需求与方案生成，并附上本地启动说明。切换范围可以分别生成和下载对应项目。</p>
       <template v-if="task">
-        <div class="generation-progress-meta"><span>{{ task.stage === 'planning' ? '规划文件清单' : task.stage === 'packaging' ? '整理与打包' : '编写项目文件' }}</span><span>{{ task.files.length }} / {{ task.totalFiles || '—' }}</span></div>
+        <div class="generation-progress-meta"><span>{{ task.stage ? stageLabels[task.stage] : '准备生成' }}</span><span>{{ task.files.length }} / {{ task.totalFiles || '—' }}</span></div>
         <div class="generation-progress" role="progressbar" aria-label="项目生成进度" :aria-valuenow="percent" aria-valuemin="0" aria-valuemax="100"><span :style="{ width: `${Math.max(percent, running ? 4 : 0)}%` }"></span></div>
         <p v-if="running && task.currentFile" class="generation-current"><AppIcon name="edit" :size="13" /><code>{{ task.currentFile }}</code></p>
         <details v-if="task.files.length" class="generation-files"><summary>查看已生成的文件 · {{ task.files.length }}</summary><ul><li v-for="file in task.files" :key="file.path"><AppIcon name="file" :size="13" /><code>{{ file.path }}</code><AppIcon name="check" :size="13" /></li></ul></details>
-        <div v-if="task.status === 'completed'" class="generation-ready"><p>下载解压后，按 README 配置环境，再在项目根目录运行：</p><code>npm install<br />npm run dev</code><p v-if="scope === 'fullstack'">frontend 为前端，backend 为 NestJS 服务；根目录命令会启动两端，接口约定见 API.md。</p><p v-else-if="scope === 'backend'">配置参考 .env.example，接口调用方式见 API.md，数据初始化步骤见 README。</p><p>构建命令：<code>npm run build</code>。项目附带 README 和需求文档；已检查文件结构与本地引用，依赖安装和构建请在本地验证。</p></div>
+        <div v-if="task.status === 'completed'" class="generation-ready"><p>下载解压后，按 README 配置环境，再在项目根目录运行：</p><code>npm install<br />npm run dev</code><p v-if="scope === 'fullstack'">frontend 为前端，backend 为 NestJS 服务；根目录命令会启动两端，接口约定见 API.md。</p><p v-else-if="scope === 'backend'">配置参考 .env.example，接口调用方式见 API.md，数据初始化步骤见 README。</p><p>构建：<code>npm run build</code>；测试：<code>npm test</code>。实际执行状态与覆盖范围见测试报告。</p><p v-if="task.commit">已保存到我的已有项目 · Git {{ task.commit.slice(0, 8) }}。后续需求更新请进入该项目，继续迭代代码与测试。</p></div>
+        <ProjectTestReport :task="task" />
       </template>
       <p v-if="reconnecting && running" class="ai-feedback" role="status">连接中断，正在重连；后台生成会继续。</p>
       <p v-if="running && task?.progressMessage" class="ai-feedback" role="status">{{ task.progressMessage }}</p>
       <p v-if="error" class="ai-feedback error" role="alert">{{ error }}</p>
+      <p v-if="task?.status === 'failed' || task?.status === 'cancelled'" class="generation-hint resume-hint" role="status">已保存 {{ task.files.length }} 个完整文件。继续创建会沿用当前任务和进度，从未完成的文件继续；单个文件中断时会重新生成该文件。</p>
       <div class="generation-actions">
         <span v-if="running" class="generation-hint">切换页签后仍会继续生成</span>
         <button v-if="running" type="button" class="secondary-button" :disabled="cancelling" @click="cancel">{{ cancelling ? '正在停止…' : '停止生成' }}</button>
-        <button v-else-if="task?.status === 'completed'" type="button" class="primary-button" :disabled="downloading" @click="download"><AppIcon name="download" :size="16" />{{ downloading ? '正在下载…' : '下载项目 ZIP' }}</button>
-        <button v-else type="button" class="primary-button" :disabled="active || disabled" @click="generate">{{ loading ? '正在读取…' : starting ? '正在开始…' : loadFailed ? '重新读取记录' : task ? '重试生成项目' : '生成项目' }}<AppIcon name="arrow-right" :size="16" /></button>
+        <template v-else-if="task?.status === 'completed'"><button type="button" class="secondary-button" :disabled="managing" @click="manage">{{ managing ? '正在打开…' : task.commit ? '编辑已有项目' : '纳入项目管理' }}</button><button type="button" class="primary-button" :disabled="downloading" @click="download"><AppIcon name="download" :size="16" />{{ downloading ? '正在下载…' : '下载项目 ZIP' }}</button></template>
+        <template v-else><button v-if="task?.status === 'failed' || task?.status === 'cancelled'" type="button" class="secondary-button" :disabled="active || disabled" @click="generate(true)">重新生成</button><button type="button" class="primary-button" :disabled="active || disabled" @click="generate()">{{ loading ? '正在读取…' : starting ? '正在开始…' : loadFailed ? '重新读取记录' : task ? '继续创建' : '生成项目' }}<AppIcon name="arrow-right" :size="16" /></button></template>
       </div>
     </div>
   </section>
@@ -234,5 +251,6 @@ defineExpose({ focus })
 .generation-ready > code { display: block; margin: 9px 0; color: #56734a; font-size: 11px; line-height: 1.9; }
 .generation-actions { display: flex; justify-content: flex-end; gap: 12px; align-items: center; margin-top: 20px; }
 .generation-hint { margin-right: auto; font-size: 10px; color: #95a18c; }
+.resume-hint { margin-top: 12px; line-height: 1.9; }
 @media (max-width: 600px) { .generation-body { padding: 16px 14px; } .generation-actions { flex-wrap: wrap; } }
 </style>

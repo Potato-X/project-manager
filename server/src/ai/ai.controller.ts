@@ -1,12 +1,16 @@
 import {
-  BadGatewayException, Body, Controller, Get, HttpCode, Param, ParseUUIDPipe,
-  Post, Put, Query, Sse,
+  BadGatewayException, Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe,
+  Post, Put, Query, Res, Sse, UploadedFile, UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { type Response } from 'express';
 import { AiConfigService } from './ai-config.service';
 import { AiTasksService } from './ai-tasks.service';
-import { AnalysisFeedbackDto, AnalyzeRequirementsDto, ConfirmSolutionDto, GenerateProjectDto, UpdateAiConfigDto } from './ai.dto';
+import { AnalysisFeedbackDto, AnalyzeRequirementsDto, ConfirmSolutionDto, GenerateProjectDto, IterateProjectDto, ProjectVersionDto, UpdateAiConfigDto } from './ai.dto';
 import { AiProviderError, ResponsesClient } from './responses.client';
 import { GenerationService } from './generation.service';
+import { RequirementsDocumentsService } from './requirements-documents.service';
+import { decodeMultipartFilename, MAX_REQUIREMENT_DOCUMENT_BYTES, type RequirementDocumentFile } from './requirements-document';
 
 @Controller('ai')
 export class AiController {
@@ -15,6 +19,7 @@ export class AiController {
     private readonly tasks: AiTasksService,
     private readonly client: ResponsesClient,
     private readonly generations: GenerationService,
+    private readonly documents: RequirementsDocumentsService,
   ) {}
 
   @Get('config')
@@ -40,6 +45,18 @@ export class AiController {
       throw error;
     }
     return { ok: true, model: config.model, latencyMs: Date.now() - start };
+  }
+
+  @Post('requirements/import')
+  @HttpCode(200)
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_REQUIREMENT_DOCUMENT_BYTES, files: 1, fields: 0, parts: 1 } }))
+  async importRequirements(@Res({ passthrough: true }) response: Response, @UploadedFile() file?: RequirementDocumentFile) {
+    if (file) file.originalname = decodeMultipartFilename(file.originalname);
+    const controller = new AbortController();
+    const cancel = () => { if (!response.writableEnded) controller.abort(); };
+    response.once('close', cancel);
+    try { return await this.documents.parse(file, controller.signal); }
+    finally { response.removeListener('close', cancel); }
   }
 
   @Post('requirements')
@@ -97,6 +114,39 @@ export class AiController {
   @HttpCode(202)
   retryGeneration(@Param('id', new ParseUUIDPipe()) id: string) { return this.generations.retry(id); }
 
+  @Post('generations/:id/resume')
+  @HttpCode(202)
+  resumeGeneration(@Param('id', new ParseUUIDPipe()) id: string) { return this.generations.resume(id); }
+
   @Get('generations/:id/download')
   download(@Param('id', new ParseUUIDPipe()) id: string) { return this.generations.download(id); }
+
+  @Get('projects')
+  projects() { return this.generations.projects(); }
+
+  @Get('projects/:id')
+  project(@Param('id', new ParseUUIDPipe()) id: string) { return this.generations.project(id); }
+
+  @Delete('projects/:id')
+  @HttpCode(204)
+  deleteProject(@Param('id', new ParseUUIDPipe()) id: string) { return this.generations.deleteProject(id); }
+
+  @Post('projects/:id/iterate')
+  @HttpCode(202)
+  iterate(@Param('id', new ParseUUIDPipe()) id: string, @Body() dto: IterateProjectDto) {
+    return this.generations.iterate(id, dto.request, dto.baseCommit);
+  }
+
+  @Post('projects/:id/test')
+  @HttpCode(202)
+  testProject(@Param('id', new ParseUUIDPipe()) id: string, @Body() dto: ProjectVersionDto) {
+    return this.generations.iterate(id, '复测现有功能与构建', dto.baseCommit, true);
+  }
+
+  @Post('generations/:id/manage')
+  @HttpCode(200)
+  manage(@Param('id', new ParseUUIDPipe()) id: string) { return this.generations.manage(id); }
+
+  @Get('generations/:id/test-report')
+  report(@Param('id', new ParseUUIDPipe()) id: string) { return this.generations.report(id); }
 }

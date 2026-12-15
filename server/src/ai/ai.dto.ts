@@ -3,6 +3,7 @@ import {
   IsBoolean, IsIn, IsOptional, IsString, Matches, MaxLength, MinLength, ValidateIf,
 } from 'class-validator';
 import { GENERATION_SCOPES, type GenerationScope } from './generation.types';
+import { MAX_REQUIREMENT_CHARACTERS } from './requirements-document';
 
 const trim = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim() : value;
@@ -44,7 +45,7 @@ export class AnalyzeRequirementsDto {
   @IsString()
   @Transform(trim)
   @MinLength(20)
-  @MaxLength(10000)
+  @MaxLength(MAX_REQUIREMENT_CHARACTERS)
   description!: string;
 }
 
@@ -68,4 +69,18 @@ export class GenerateProjectDto {
   @ValidateIf((_object, value) => value !== undefined)
   @IsIn(GENERATION_SCOPES)
   scope?: GenerationScope;
+}
+
+export class ProjectVersionDto {
+  @IsString()
+  @Matches(/^[a-f0-9]{40}$/)
+  baseCommit!: string;
+}
+
+export class IterateProjectDto extends ProjectVersionDto {
+  @IsString()
+  @Transform(trim)
+  @MinLength(5)
+  @MaxLength(6000)
+  request!: string;
 }

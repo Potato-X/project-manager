@@ -1,14 +1,23 @@
 import { posix } from 'node:path';
-import { AiProviderError } from './responses.client';
+import { AiProviderError } from './ai-provider.error';
 import { type GenerationScope, type ProjectFile, type ProjectPlan } from './generation.types';
 import { PROJECT_SCOPES } from './project-scope';
+import { localModuleReferences } from './project-imports';
+import { fileBuffer, isImageAsset } from './project-assets';
 
-export const MAX_PROJECT_FILES = PROJECT_SCOPES.frontend.maxFiles;
 export const MAX_PROJECT_BYTES = PROJECT_SCOPES.frontend.maxBytes;
 export const REQUIREMENTS_FILE = 'SPROUT_REQUIREMENTS.md';
+export const TEST_REPORT_FILE = 'SPROUT_TEST_REPORT.md';
+export const TEST_PLAN_FILE = 'SPROUT_TEST_PLAN.json';
 const invalid = (message: string): never => {
   throw new AiProviderError('INVALID_PROJECT', message);
 };
+
+function missingLocalFile(file: ProjectFile, reference: string, line: number, page = false): never {
+  let path = '无效或超出项目目录的路径';
+  try { path = projectPath(reference); } catch { /* Never reflect arbitrary source text or absolute machine paths. */ }
+  return invalid(`生成${page ? '页面' : '项目'}引用了缺失的${page ? '入口或资源' : '本地文件'}：${projectPath(file.path)}:${line} → ${path}。请补齐文件或修正引用路径后重试。`);
+}
 
 export function projectPath(value: unknown): string {
   if (typeof value !== 'string' || !value || value.length > 180 ||
@@ -19,16 +28,28 @@ export function projectPath(value: unknown): string {
   if (parts.some(part => !part || part === '.' || part === '..' || /[. ]$/.test(part) ||
       /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part) ||
       ['.git', 'node_modules', 'dist', '.npmrc', '.yarnrc', '.ssh', '.aws'].includes(part.toLowerCase()) ||
-      (/^\.env(?:\.|$)/i.test(part) && part !== '.env.example')) || value.toUpperCase() === REQUIREMENTS_FILE.toUpperCase()) {
+      (/^\.env(?:\.|$)/i.test(part) && part !== '.env.example')) || [REQUIREMENTS_FILE, TEST_REPORT_FILE].some(path => value.toUpperCase() === path.toUpperCase())) {
     return invalid('模型返回了不允许写入的项目文件路径，请重试生成。');
   }
   return value;
 }
 
 export function parseObject(text: string, allowEnvelope = false): Record<string, unknown> {
-  const raw = text.trim().replace(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i, '$1');
+  let raw = text.trim();
+  if (allowEnvelope) {
+    // Some gateways expose a separate reasoning prefix in the final text.
+    // Remove only complete leading wrappers; never edit strings inside JSON/source.
+    raw = raw.replace(/^(?:<(think|analysis)>[\s\S]*?<\/\1>\s*)+/i, '').trim();
+    if (/^<(?:think|analysis)>/i.test(raw)) {
+      throw new AiProviderError('INVALID_PROJECT_JSON', '模型只返回了未完成的思考内容，尚无完整的项目 JSON。');
+    }
+  }
+  raw = raw.replace(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i, '$1');
   try {
-    const value: unknown = JSON.parse(raw);
+    let value: unknown = JSON.parse(raw);
+    // A gateway may serialize output_text one extra time. Decode exactly once,
+    // only for model output; package/config JSON still requires a plain object.
+    if (allowEnvelope && typeof value === 'string') value = JSON.parse(value);
     if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
     throw new AiProviderError('INVALID_PROJECT_JSON', '模型返回的项目数据必须是单个 JSON 对象。');
   } catch (error) {
@@ -63,12 +84,18 @@ export function parseObject(text: string, allowEnvelope = false): Record<string,
   throw new AiProviderError('INVALID_PROJECT_JSON', '模型返回的项目数据不是完整 JSON，无法读取文件规划或源码。');
 }
 
-export function parsePlan(text: string, scope: GenerationScope = 'frontend'): ProjectPlan {
+export function parsePlan(text: string, scope: GenerationScope = 'frontend', existingProjectName?: string): ProjectPlan {
   const value = parseObject(text, true);
-  if (typeof value.name !== 'string' || !/^[a-z][a-z0-9-]{0,59}$/.test(value.name) ||
-      typeof value.architecture !== 'string' || !value.architecture.trim() || value.architecture.length > 8000 ||
-      !Array.isArray(value.files) || value.files.length < 3 || value.files.length > PROJECT_SCOPES[scope].maxFiles) {
-    return invalid(`项目文件规划不完整或超出${PROJECT_SCOPES[scope].label}首版规模（最多 ${PROJECT_SCOPES[scope].maxFiles} 个文件），请缩小需求后重试。`);
+  // Iteration and recovery names belong to the saved project, not model output.
+  const name = existingProjectName ?? value.name;
+  if (typeof name !== 'string' || !/^[a-z][a-z0-9-]{0,59}$/.test(name)) {
+    return invalid('规划中的项目名无效，需以小写英文字母开头，仅含小写字母、数字或连字符，最长 60 字符。');
+  }
+  if (typeof value.architecture !== 'string' || !value.architecture.trim() || value.architecture.length > 8000) {
+    return invalid('规划缺少有效的架构说明，architecture 需为非空文本且不超过 8000 字符。');
+  }
+  if (!Array.isArray(value.files) || value.files.length < 3) {
+    return invalid('规划中的 files 需为文件清单，至少包含 3 个文件，请补齐规划后重试。');
   }
   const files = value.files.map((item: unknown) => {
     if (!item || typeof item !== 'object' || !('path' in item) || !('purpose' in item) ||
@@ -89,8 +116,9 @@ export function parsePlan(text: string, scope: GenerationScope = 'frontend'): Pr
     return invalid('项目规划缺少 package.json 或 README.md，请重试生成。');
   }
   validateScopeFiles(files, scope);
-  projectPath(value.name);
-  return { name: value.name, architecture: value.architecture, files };
+  projectPath(name);
+  if (value.summary !== undefined && (typeof value.summary !== 'string' || !value.summary.trim() || value.summary.length > 240)) return invalid('项目功能总结格式无效。');
+  return { name, architecture: value.architecture, files, ...(typeof value.summary === 'string' ? { summary: value.summary } : {}) };
 }
 
 export function parseFile(text: string, expectedPath: string): ProjectFile {
@@ -117,8 +145,10 @@ function validateScopeFiles(files: { path: string }[], scope: GenerationScope) {
 
 export function validateProject(files: ProjectFile[], scope: GenerationScope = 'frontend') {
   validateScopeFiles(files, scope);
-  if (files.reduce((bytes, file) => bytes + Buffer.byteLength(file.content), 0) > PROJECT_SCOPES[scope].maxBytes) {
-    return invalid('项目超出首版大小限制，请缩小需求后重试。');
+  if (files.some(file => file.encoding && !isImageAsset(file.path))) return invalid('二进制文件仅支持 public 目录中的图片素材。');
+  if (files.filter(file => file.encoding).reduce((bytes, file) => bytes + fileBuffer(file).length, 0) > 64_000_000) return invalid('图片素材累计超过 64 MB，请清理旧素材后重试。');
+  if (files.filter(file => !file.encoding).reduce((bytes, file) => bytes + Buffer.byteLength(file.content), 0) > PROJECT_SCOPES[scope].maxBytes) {
+    return invalid(`${PROJECT_SCOPES[scope].label}源码总大小超过 ${PROJECT_SCOPES[scope].maxBytes / 1_000_000} MB，文件数量不限，但仍需控制源码总大小。`);
   }
   const manifests = files.filter(file => posix.basename(file.path) === 'package.json');
   if (!manifests.some(file => file.path === 'package.json')) return invalid('项目缺少根 package.json，请重试生成。');
@@ -150,9 +180,13 @@ export function validateProject(files: ProjectFile[], scope: GenerationScope = '
     }
   }
   const known = new Set(files.map(file => file.path));
-  const exists = (reference: string) => [reference, ...['.ts', '.tsx', '.js', '.jsx', '.vue', '.json', '.css', '/index.ts', '/index.tsx', '/index.js', '/index.jsx'].map(ext => reference + ext),
-    ...(/\.js$/.test(reference) ? [reference.slice(0, -3) + '.ts', reference.slice(0, -3) + '.tsx'] : [])].some(p => known.has(p));
+  const exists = (reference: string) => [reference, ...['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.json', '.css', '/index.ts', '/index.tsx', '/index.js', '/index.jsx'].map(ext => reference + ext),
+    ...(/\.js$/.test(reference) ? [reference.slice(0, -3) + '.ts', reference.slice(0, -3) + '.tsx'] : []),
+    ...(/\.jsx$/.test(reference) ? [reference.slice(0, -4) + '.tsx'] : []),
+    ...(/\.mjs$/.test(reference) ? [reference.slice(0, -4) + '.mts'] : []),
+    ...(/\.cjs$/.test(reference) ? [reference.slice(0, -4) + '.cts'] : [])].some(p => known.has(p));
   for (const file of files) {
+    if (file.encoding) continue;
     if (file.path.endsWith('.json')) {
       try { JSON.parse(file.content); } catch { return invalid('生成项目包含无效的 JSON 文件，请重试生成。'); }
     }
@@ -161,14 +195,13 @@ export function validateProject(files: ProjectFile[], scope: GenerationScope = '
         const ref = match[2]!;
         if (/^(?:[a-z]+:|\/\/|#)/i.test(ref) || (match[1] === 'href' && !/\.[a-z0-9]+$/i.test(ref))) continue;
         const reference = posix.normalize(posix.join(posix.dirname(file.path), ref.startsWith('/') ? ref.slice(1) : ref));
-        if (!exists(reference)) return invalid('生成页面引用了缺失的入口或资源，请重试生成。');
+        const publicReference = (file.path.startsWith('frontend/') ? 'frontend/' : '') + 'public/' + ref.replace(/^\//, '');
+        if (!exists(reference) && !exists(publicReference)) return missingLocalFile(file, reference, file.content.slice(0, match.index!).split('\n').length, true);
       }
     }
-    if (!/\.(?:[cm]?[jt]sx?|vue|css)$/.test(file.path)) continue;
-    const imports = file.content.matchAll(/(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*|@import\s*)['"](\.[^'"\n]+)['"]/g);
-    for (const match of imports) {
-      const reference = posix.normalize(posix.join(posix.dirname(file.path), match[1]!.split(/[?#]/)[0]!));
-      if (!exists(reference)) return invalid('生成项目引用了缺失的本地文件，请重试生成。');
+    for (const imported of localModuleReferences(file)) {
+      const reference = posix.normalize(posix.join(posix.dirname(file.path), imported.path.split(/[?#]/)[0]!));
+      if (!exists(reference)) return missingLocalFile(file, reference, imported.line);
     }
   }
 }

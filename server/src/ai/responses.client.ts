@@ -1,60 +1,68 @@
 import { Injectable } from '@nestjs/common';
 import { type AiRuntimeConfig } from './ai.types';
 
-export class AiProviderError extends Error {
-  constructor(readonly code: string, message: string) { super(message); }
-}
+import { AiProviderError } from './ai-provider.error';
+import { providerFailure } from './provider-failure';
+export { AiProviderError } from './ai-provider.error';
 
 export interface ResponsePrompt {
   instructions: string;
   input: string;
   maxOutputTokens?: number;
   jsonSchema?: { name: string; schema: Record<string, unknown> };
+  stream?: boolean;
+  outputMode?: 'schema' | 'json' | 'text';
 }
 
 function outputText(response: unknown): string | undefined {
   if (!response || typeof response !== 'object') return;
-  const result = response as { status?: unknown; output?: unknown };
+  const result = response as { status?: unknown; output?: unknown; output_text?: unknown };
   if (result.status === 'incomplete') {
     throw new AiProviderError('INCOMPLETE_OUTPUT', '模型输出未完成，可能达到输出上限；请提高输出预算或缩小需求范围。');
   }
-  if (result.status === 'failed') throw new AiProviderError('MODEL_FAILED', '模型执行失败，请检查模型权限、账户额度或网关状态后重试。');
-  if (!Array.isArray(result.output)) return;
+  if (result.status === 'failed') throw providerFailure(response);
+  if (!Array.isArray(result.output)) return typeof result.output_text === 'string' && result.output_text.trim() ? result.output_text : undefined;
   const parts: string[] = [];
-  for (const item of result.output) {
-    if (!item || item.type !== 'message' || !Array.isArray(item.content)) continue;
+  const messages = result.output.filter(item => item?.type === 'message' && Array.isArray(item.content));
+  const finals = messages.filter(item => item.phase === 'final_answer');
+  for (const item of finals.length ? finals : messages) {
     for (const part of item.content) {
       if (part?.type === 'refusal') throw new AiProviderError('MODEL_REFUSAL', '模型拒绝了本次请求，请调整需求描述。');
       if (part?.type === 'output_text' && typeof part.text === 'string') parts.push(part.text);
     }
   }
-  return parts.length ? parts.join('') : undefined;
+  return parts.length ? parts.join('') : typeof result.output_text === 'string' && result.output_text.trim() ? result.output_text : undefined;
 }
 
-async function rejectsStructuredOutput(response: Response) {
-  if (![400, 422].includes(response.status)) return false;
+function rejectsStructuredOutput(status: number, value: unknown) {
+  if (![400, 422].includes(status)) return false;
   // Inspect compatibility metadata in memory; never log or return upstream bodies.
-  const body = await response.json().catch(() => null) as { error?: { param?: unknown; message?: unknown } } | null;
+  const body = value as { error?: { param?: unknown; message?: unknown } } | null;
   const param = typeof body?.error?.param === 'string' ? body.error.param : '';
   const message = typeof body?.error?.message === 'string' ? body.error.message : '';
-  return (/^text(?:\.format(?:\.|$)|$)/.test(param) || /text\.format|json_schema|structured.output/i.test(message)) &&
+  return (/^text(?:\.format(?:\.|$)|$)/.test(param) || /text\.format|json_schema|json_object|structured.output/i.test(message)) &&
     /unsupported|not supported|does not support|not support|unknown|unrecognized|not allowed/i.test(message);
 }
 
-function upstreamError(status: number) {
-  if (status >= 300 && status < 400) {
-    return new AiProviderError('ENDPOINT_REDIRECTED', '模型接口返回了重定向，请填写服务商实际的 API 根地址。');
+async function responseJson(body: ReadableStream<Uint8Array>, limit = 1_000_000) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let bytes = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      bytes += chunk.value?.byteLength ?? 0;
+      if (bytes > limit) throw new AiProviderError('OUTPUT_TOO_LARGE', '模型接口返回的完整响应过大，请缩小需求范围。');
+      text += decoder.decode(chunk.value, { stream: !chunk.done });
+      if (chunk.done) break;
+    }
+    try { return JSON.parse(text) as unknown; }
+    catch { throw new AiProviderError('INVALID_RESPONSE', '模型接口返回了无效的完整响应，请确认网关支持 Responses API。'); }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
-  if (status === 401 || status === 403) {
-    return new AiProviderError('API_KEY_REJECTED', 'API Key 无效或无权访问所选模型，请检查配置。');
-  }
-  if (status === 404) {
-    return new AiProviderError('MODEL_OR_ENDPOINT_NOT_FOUND', '模型或 Responses 接口不存在，请检查模型 ID 和接口地址。');
-  }
-  if (status === 429) {
-    return new AiProviderError('RATE_LIMITED', '模型接口限流或额度不足，请检查账户后重试。');
-  }
-  return new AiProviderError('PROVIDER_REJECTED', `模型接口请求失败（HTTP ${status}），请检查模型、额度和接口兼容性。`);
 }
 
 function connectionError(error: unknown): AiProviderError {
@@ -77,9 +85,11 @@ function connectionError(error: unknown): AiProviderError {
         return new AiProviderError('CONNECTION_REFUSED', '模型接口拒绝连接，请检查 API 地址、端口及服务是否可用。');
       case 'ETIMEDOUT':
       case 'UND_ERR_CONNECT_TIMEOUT':
+        return new AiProviderError('TIMEOUT', '连接模型接口超时（尚未建立连接），请检查服务器网络、代理和接口可用性。', true);
       case 'UND_ERR_HEADERS_TIMEOUT':
+        return new AiProviderError('TIMEOUT', '等待模型接口响应头超时，网关可能排队或未及时响应。', true);
       case 'UND_ERR_BODY_TIMEOUT':
-        return new AiProviderError('TIMEOUT', '服务器连接模型接口超时，请检查服务器网络、代理和接口可用性。');
+        return new AiProviderError('TIMEOUT', '读取模型响应超时，网关长时间未发送数据。', true);
       case 'CERT_HAS_EXPIRED':
       case 'CERT_NOT_YET_VALID':
       case 'DEPTH_ZERO_SELF_SIGNED_CERT':
@@ -90,7 +100,7 @@ function connectionError(error: unknown): AiProviderError {
         return new AiProviderError('TLS_CERTIFICATE_ERROR', '模型接口 TLS 证书校验失败，请检查接口域名、证书和服务器信任配置。');
       case 'ECONNRESET':
       case 'UND_ERR_SOCKET':
-        return new AiProviderError('CONNECTION_INTERRUPTED', '服务器与模型接口的连接中断，请检查网络或网关状态后重试。');
+        return new AiProviderError('CONNECTION_INTERRUPTED', '服务器与模型接口的连接中断，请检查网络或网关状态后重试。', true);
     }
     if (detail.cause) pending.push(detail.cause);
     if (Array.isArray(detail.errors)) pending.push(...detail.errors.slice(0, 20));
@@ -134,7 +144,7 @@ async function* readEvents(body: ReadableStream<Uint8Array>) {
 
 @Injectable()
 export class ResponsesClient {
-  private readonly unsupportedSchemas = new Set<string>();
+  private readonly unsupportedFormats = new Set<string>();
 
   async generate(
     config: AiRuntimeConfig,
@@ -145,34 +155,49 @@ export class ResponsesClient {
     const timeout = AbortSignal.timeout(config.timeoutMs);
     const combined = AbortSignal.any([signal, timeout]);
     try {
-      const schemaKey = JSON.stringify([config.baseUrl, config.model]);
-      const useSchema = !!prompt.jsonSchema && !this.unsupportedSchemas.has(schemaKey);
-      const request = (structured: boolean) => fetch(`${config.baseUrl}/responses`, {
+      const formatKey = (format: string) => JSON.stringify([config.baseUrl, config.model, format]);
+      const requested = prompt.outputMode ?? (prompt.jsonSchema ? 'schema' : 'text');
+      let format = requested === 'schema' && !prompt.jsonSchema ? 'text' : requested;
+      const fallback = (value: string) => value === 'schema' ? 'json' as const : 'text' as const;
+      while (format !== 'text' && this.unsupportedFormats.has(formatKey(format))) format = fallback(format);
+      const request = () => fetch(`${config.baseUrl}/responses`, {
         method: 'POST', redirect: 'manual', signal: combined,
         headers: { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: config.model, instructions: prompt.instructions, input: prompt.input,
+          model: config.model, instructions: prompt.instructions,
+          input: prompt.input,
           max_output_tokens: prompt.maxOutputTokens ?? config.maxOutputTokens,
-          stream: true, store: false,
-          ...(structured ? { text: { format: { type: 'json_schema', ...prompt.jsonSchema, strict: true } } } : {}),
+          stream: prompt.stream ?? true, store: false,
+          ...(format === 'schema' ? { text: { format: { type: 'json_schema', ...prompt.jsonSchema, strict: true } } }
+            : format === 'json' ? { text: { format: { type: 'json_object' } } } : {}),
         }),
       });
-      let response = await request(useSchema);
-      if (useSchema && await rejectsStructuredOutput(response)) {
-        if (this.unsupportedSchemas.size >= 64) this.unsupportedSchemas.clear();
-        this.unsupportedSchemas.add(schemaKey);
-        response = await request(false);
+      let response = await request();
+      while (!response.ok) {
+        const errorBody = response.body ? await responseJson(response.body, 65536).catch(() => undefined) : undefined;
+        const failure = providerFailure(errorBody, response.status);
+        if (format === 'text' || failure.code !== 'PROVIDER_REJECTED' || !rejectsStructuredOutput(response.status, errorBody)) throw failure;
+        if (this.unsupportedFormats.size >= 128) this.unsupportedFormats.clear();
+        this.unsupportedFormats.add(formatKey(format));
+        format = fallback(format);
+        while (format !== 'text' && this.unsupportedFormats.has(formatKey(format))) format = fallback(format);
+        response = await request();
       }
-      if (!response.ok) {
-        if (!response.bodyUsed) await response.body?.cancel();
-        throw upstreamError(response.status);
+      const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+      if (response.body && /^application\/(?:json|[^;]+\+json)(?:\s*;|$)/.test(contentType)) {
+        const result = outputText(await responseJson(response.body));
+        if (!result?.trim()) throw new AiProviderError('INVALID_RESPONSE', '完整响应中没有 Responses 文本内容，请检查网关的 Responses API 兼容性。');
+        if (result.length > 200000) throw new AiProviderError('OUTPUT_TOO_LARGE', '模型输出过长，请精简需求后重试。');
+        onDelta(result);
+        return result;
       }
-      if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+      if (!response.body || !contentType.includes('text/event-stream')) {
         await response.body?.cancel();
         throw new AiProviderError('INVALID_STREAM', '接口未返回 Responses SSE 流，请确认网关支持 Responses API。');
       }
       let text = '';
       const doneParts = new Map<string, string>();
+      const doneItems = new Map<number, unknown>();
       let finalText: string | undefined;
       let completed = false;
       for await (const data of readEvents(response.body)) {
@@ -191,14 +216,18 @@ export class ResponsesClient {
           onDelta(event.delta);
         } else if (event.type === 'response.output_text.done' && typeof event.text === 'string') {
           doneParts.set(`${event.output_index ?? 0}:${event.content_index ?? 0}`, event.text);
+        } else if (event.type === 'response.output_item.done' && event.item && typeof event.item === 'object') {
+          doneItems.set(typeof event.output_index === 'number' ? event.output_index : doneItems.size, event.item);
         } else if (event.type === 'response.completed') {
-          finalText = outputText(event.response) ?? (doneParts.size ? [...doneParts.values()].join('') : undefined);
+          const order = (key: string) => key.split(':').map(Number);
+          const parts = [...doneParts.entries()].sort(([a], [b]) => { const aa = order(a); const bb = order(b); return aa[0]! - bb[0]! || aa[1]! - bb[1]!; });
+          finalText = outputText(event.response) ?? outputText({ output: [...doneItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item) }) ?? (parts.length ? parts.map(([, value]) => value).join('') : undefined);
           completed = true;
           break;
         } else if (event.type === 'response.incomplete') {
           throw new AiProviderError('INCOMPLETE_OUTPUT', '模型输出未完成，可能达到输出上限；请提高输出预算或缩小需求范围。');
         } else if (['response.failed', 'error', 'response.error'].includes(String(event.type))) {
-          throw new AiProviderError('MODEL_FAILED', '模型执行失败，请检查模型权限、账户额度或网关状态后重试。');
+          throw providerFailure(event);
         } else if (event.type === 'response.refusal.delta') {
           throw new AiProviderError('MODEL_REFUSAL', '模型拒绝了本次请求，请调整需求描述。');
         }
@@ -212,7 +241,7 @@ export class ResponsesClient {
       return result;
     } catch (error) {
       if (signal.aborted) throw error;
-      if (timeout.aborted) throw new AiProviderError('TIMEOUT', '模型响应超时，请稍后重试或缩小需求范围。');
+      if (timeout.aborted) throw new AiProviderError('TIMEOUT', `单次模型请求超过 ${config.timeoutMs / 1000} 秒（AI_REQUEST_TIMEOUT_MS）。如持续超时，请检查网关响应速度，或适当提高请求时限。`, true);
       if (error instanceof AiProviderError) throw error;
       throw connectionError(error);
     }

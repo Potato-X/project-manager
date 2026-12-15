@@ -1,5 +1,6 @@
 import { deflateRawSync } from 'node:zlib';
 import { type ProjectFile } from './generation.types';
+import { fileBuffer } from './project-assets';
 
 const crcTable = Array.from({ length: 256 }, (_, index) => {
   let value = index;
@@ -20,7 +21,7 @@ export function projectZip(root: string, files: ProjectFile[]): Buffer {
   let offset = 0;
   for (const file of files) {
     const name = Buffer.from(`${root}/${file.path}`, 'utf8');
-    const content = Buffer.from(file.content, 'utf8');
+    const content = fileBuffer(file);
     const compressed = deflateRawSync(content);
     const checksum = crc32(content);
     const local = Buffer.alloc(30);

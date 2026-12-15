@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
+    "test": "node --experimental-strip-types --test test/*.test.mjs",
+    "test:documents": "node --experimental-strip-types --test test/requirement-documents.test.mjs",
+    "test:clarifications": "node --experimental-strip-types --test test/clarifications.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
